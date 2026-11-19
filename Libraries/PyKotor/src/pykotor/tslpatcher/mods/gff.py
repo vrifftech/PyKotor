@@ -190,7 +190,7 @@ def _coerce_scalar(
         return _parse_char(value, empty_value=_INVALID if new_field else 0)
     if field_type in _INTEGER_RANGES:
         signed_type = field_type in {GFFFieldType.Int16, GFFFieldType.Int32, GFFFieldType.Int64}
-        return _parse_int(value, field_type, allow_negative=new_field and signed_type)
+        return _parse_int(value, field_type, allow_negative=signed_type)
     if field_type in {GFFFieldType.Single, GFFFieldType.Double}:
         return _parse_float(value)
     if field_type is GFFFieldType.String:
@@ -843,7 +843,7 @@ class ModifyFieldGFF(ModifyGFF):
         if field_type is GFFFieldType.Int8:
             parsed_value = _parse_char(raw_value, empty_value=_INVALID)
         elif field_type in _INTEGER_RANGES:
-            parsed_value = _parse_int(raw_value, field_type, allow_negative=False)
+            parsed_value = _coerce_scalar(raw_value, field_type, new_field=False)
         elif field_type in {GFFFieldType.Single, GFFFieldType.Double}:
             parsed_value = _parse_float(raw_value)
         elif field_type in {GFFFieldType.Vector3, GFFFieldType.Vector4}:
