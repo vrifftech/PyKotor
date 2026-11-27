@@ -146,6 +146,7 @@ class NssLexer:
         "BITWISE_UNSIGNED_RIGHT_ASSIGNMENT_OPERATOR",
         "CONTINUE_CONTROL",
         "STRUCT",
+        "CONST",
         "INCREMENT",
         "DECREMENT",
     ]
@@ -185,6 +186,10 @@ class NssLexer:
 
     def t_INCLUDE(self, t):
         r"\#include"  # noqa: D300, D400, D415
+        return t
+
+    def t_CONST(self, t):
+        r"const\b"
         return t
 
     def t_OBJECTSELF_VALUE(self, t):
@@ -356,8 +361,8 @@ class NssLexer:
         return t
 
     def t_FLOAT_VALUE(self, t):
-        r"[0-9]+\.[0-9]*f?"  # noqa: D300, D400, D415
-        literal = t.value[:-1] if t.value.endswith("f") else t.value
+        r"(?:[0-9]+\.[0-9]*[fF]?|[0-9]+[fF])"  # noqa: D300, D400, D415
+        literal = t.value.rstrip("fF")
         t.value = FloatExpression(parse_kotor_float_literal(literal))
         return t
 
@@ -475,7 +480,10 @@ class NssLexer:
     def t_ADD(self, t):
         r"\+"  # noqa: D300, D400, D415
         t.value = OperatorMapping(
-            unary=[],
+            unary=[
+                UnaryOperatorMapping(NCSInstructionType.NOP, DataType.INT),
+                UnaryOperatorMapping(NCSInstructionType.NOP, DataType.FLOAT),
+            ],
             binary=[
                 BinaryOperatorMapping(
                     NCSInstructionType.ADDII, DataType.INT, DataType.INT, DataType.INT

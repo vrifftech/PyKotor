@@ -23,6 +23,7 @@ from pykotor.resource.formats.ncs.compiler.classes import (
     CodeBlock,
     CompileError,
     ConditionalBlock,
+    ConstantValue,
     ContinueStatement,
     DeclarationStatement,
     DefaultSwitchLabel,
@@ -65,6 +66,7 @@ from pykotor.resource.formats.ncs.compiler.classes import (
     VariableInitializer,
     VectorExpression,
     WhileLoopBlock,
+    resolve_constant_declaration,
     resolve_kotor_constant_expression,
     resolve_member_layout,
     statement_contains_switch_label,
@@ -87,6 +89,7 @@ class LocalSemanticSymbol:
 
     name: str
     data_type: DynamicDataType
+    constant: ConstantValue | None = None
 
 
 @dataclass
@@ -108,6 +111,7 @@ class LocalSemanticScope:
         self,
         identifier: Identifier,
         data_type: DynamicDataType,
+        constant: ConstantValue | None = None,
     ) -> LocalSemanticSymbol:
         name = identifier.label
         if name in self._symbols:
@@ -115,7 +119,7 @@ class LocalSemanticScope:
                 f"Variable '{name}' is already declared in this scope"
                 "\n  A variable name may only be declared once per lexical scope"
             )
-        symbol = LocalSemanticSymbol(name, data_type)
+        symbol = LocalSemanticSymbol(name, data_type, constant)
         self._symbols[name] = symbol
         return symbol
 
@@ -267,6 +271,8 @@ class ExpressionSemanticAnalyzer:
         if isinstance(expression, ParenthesizedExpression):
             return self._expression_type(expression.expression, scope)
         if isinstance(expression, VectorExpression):
+            for component in (expression.x, expression.y, expression.z):
+                self._expression_type(component, scope)
             expression.resolve_components(self.root)
             return DynamicDataType.VECTOR
         if isinstance(expression, MemberAccessExpression):
@@ -274,9 +280,12 @@ class ExpressionSemanticAnalyzer:
             expression.resolved_type = resolve_member_layout(self.root, base_type, expression.member).datatype
             return expression.resolved_type
         if isinstance(expression, IdentifierExpression):
-            constant = self.root.get_compile_time_constant(expression.identifier)
+            local = scope.resolve(expression.identifier.label)
+            constant = local.constant if local is not None else self.root.get_compile_time_constant(expression.identifier)
+            expression.constant_value = constant
             if constant is not None:
-                return DynamicDataType(constant.datatype)
+                expression.resolved_type = DynamicDataType(constant.datatype)
+                return expression.resolved_type
             if self.root.is_function_identifier(
                 expression.identifier.label,
                 self.source_origin,
@@ -284,7 +293,8 @@ class ExpressionSemanticAnalyzer:
                 raise CompileError(
                     f"Function identifier '{expression.identifier.label}' cannot be used as a value"
                 )
-            return self._resolve_identifier(expression.identifier.label, scope).data_type
+            expression.resolved_type = self._resolve_identifier(expression.identifier.label, scope).data_type
+            return expression.resolved_type
         if isinstance(expression, FieldAccessExpression):
             return self._resolve_field_access(expression.field_access, scope).data_type
         if isinstance(expression, EngineCallExpression):
@@ -358,7 +368,9 @@ class ExpressionSemanticAnalyzer:
             raise ValueError("Internal compiler error: FieldAccess has no identifiers")
 
         first = field_access.identifiers[0]
-        if self.root.get_compile_time_constant(first) is not None:
+        local = scope.resolve(first.label)
+        constant = local.constant if local is not None else self.root.get_compile_time_constant(first)
+        if constant is not None:
             raise CompileError(f"Cannot assign to compile-time constant '{first}'")
         if self.root.is_function_identifier(first.label, self.source_origin):
             raise CompileError(
@@ -420,7 +432,9 @@ class ExpressionSemanticAnalyzer:
         scope: LocalSemanticScope,
     ) -> DynamicDataType:
         name = expression.function_identifier.label
-        symbol = self.root.get_visible_function(name, self.source_origin)
+        if scope.resolve(name) is not None:
+            raise CompileError(f"Variable '{name}' cannot be called as a function")
+        symbol = self.root.function_map.get(name)
         if symbol is not None:
             return self._user_function_call_type(symbol, expression.arguments, scope)
 
@@ -541,10 +555,6 @@ class ExpressionSemanticAnalyzer:
         expression: UnaryOperatorExpression,
         scope: LocalSemanticScope,
     ) -> DynamicDataType:
-        if isinstance(expression.expression1, (UnaryOperatorExpression, PrefixIncrementExpression, PrefixDecrementExpression)):
-            raise CompileError(
-                "KotOR does not allow chained unary operators without parentheses"
-            )
         operand = self._expression_type(expression.expression1, scope)
         if any(operand == mapping.rhs for mapping in expression.compatibility):
             return operand
@@ -742,6 +752,14 @@ class FunctionSemanticAnalyzer(ExpressionSemanticAnalyzer):
                 self.source_origin,
                 context="a local variable name",
             )
+            if declaration.is_const:
+                if isinstance(declarator, VariableInitializer):
+                    self.validate_initializer(
+                        declarator.expression, declaration.data_type, declarator.identifier.label, scope
+                    )
+                value = resolve_constant_declaration(declaration.data_type, declarator, self.root)
+                scope.declare(declarator.identifier, declaration.data_type, value)
+                continue
             scope.declare(declarator.identifier, declaration.data_type)
             if isinstance(declarator, VariableInitializer):
                 self.validate_initializer(
@@ -873,12 +891,12 @@ class FunctionSemanticAnalyzer(ExpressionSemanticAnalyzer):
                         "Switch case/default label jumps over local declarations"
                         "\n  Case labels must have the same stack depth as switch entry"
                     )
-                self._validate_switch_label(child, state)
+                self._validate_switch_label(child, state, scope)
                 continue
 
             if isinstance(child, DeclarationStatement):
                 self._validate_declaration(child, scope)
-                locals_before_label = True
+                locals_before_label = locals_before_label or not child.is_const
                 continue
 
             if isinstance(child, SwitchStatement):
@@ -969,7 +987,7 @@ class FunctionSemanticAnalyzer(ExpressionSemanticAnalyzer):
             self._validate_for_header(statement, scope)
             body_has_skipped_local = (
                 active_switch_locals
-                or isinstance(statement.initial, DeclarationStatement)
+                or (isinstance(statement.initial, DeclarationStatement) and not statement.initial.is_const)
             )
             with self._control_scope(loop=True):
                 self._validate_switch_block(
@@ -989,6 +1007,7 @@ class FunctionSemanticAnalyzer(ExpressionSemanticAnalyzer):
         self,
         label: SwitchLabel,
         state: SwitchLabelState,
+        scope: LocalSemanticScope,
     ) -> None:
         if isinstance(label, DefaultSwitchLabel):
             if state.saw_default:
@@ -1002,10 +1021,10 @@ class FunctionSemanticAnalyzer(ExpressionSemanticAnalyzer):
                 f"{type(label).__name__}"
             )
 
+        self._expression_type(label.expression, scope)
         constant = resolve_kotor_constant_expression(
             label.expression,
             self.root,
-            allow_numeric_negation=True,
         )
         if constant is None or constant.datatype != DataType.INT:
             raise CompileError("Switch case label must be a constant integer")

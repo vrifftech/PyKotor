@@ -34,7 +34,6 @@ from pykotor.resource.formats.ncs.compiler.classes import (
     FunctionDefinition,
 )
 from pykotor.resource.formats.ncs.compiler.interpreter import Interpreter
-from pykotor.resource.formats.ncs.compiler.lexer import NssLexer
 from pykotor.resource.formats.ncs.compiler.parser import NssParser
 from utility.system.path import Path
 
@@ -53,7 +52,6 @@ class TestNSSCompiler(unittest.TestCase):
     ) -> NCS:
         if library is None:
             library = {}
-        nssLexer = NssLexer()
         nssParser = NssParser(
             library=library,
             constants=KOTOR_CONSTANTS,
@@ -62,8 +60,7 @@ class TestNSSCompiler(unittest.TestCase):
             max_include_depth=max_include_depth,
         )
 
-        parser = nssParser.parser
-        t = parser.parse(script, tracking=True)
+        t = nssParser.parse(script)
 
         ncs = NCS()
         t.compile(ncs)
@@ -144,10 +141,8 @@ class TestNSSCompiler(unittest.TestCase):
             constants=KOTOR_CONSTANTS,
             functions=KOTOR_FUNCTIONS,
         )
-        root = parser.parser.parse(
+        root = parser.parse(
             'void main() { GetObjectByTag("tag"); }',
-            lexer=NssLexer().lexer,
-            tracking=True,
         )
 
         function = next(
@@ -601,12 +596,11 @@ class TestNSSCompiler(unittest.TestCase):
     # endregion
 
     # region Logical Operator
-    def test_unary_plus_is_rejected(self):
+    def test_unary_plus_is_accepted(self):
         for data_type, value in (("int", "+7"), ("float", "+2.5")):
             with self.subTest(data_type=data_type):
                 source = f"void main() {{ {data_type} value = {value}; }}"
-                with self.assertRaisesRegex(CompileError, r"unexpected '\+'"):
-                    self.compile(source)
+                self.compile(source)
 
     def test_not_op(self):
         ncs = self.compile(
@@ -2438,7 +2432,7 @@ class TestNSSCompiler(unittest.TestCase):
         interpreter.run()
         self.assertEqual(91, interpreter.action_snapshots[-1].arg_values[0])
 
-    def test_global_initializer_cannot_call_later_function_without_prototype(self):
+    def test_global_initializer_can_call_later_function_without_prototype(self):
         source = """
             int VALUE = ComputeInitialValue();
 
@@ -2453,10 +2447,11 @@ class TestNSSCompiler(unittest.TestCase):
             }
         """
 
-        with self.assertRaisesRegex(CompileError, "Undefined function 'ComputeInitialValue'"):
-            self.compile(source)
+        interpreter = Interpreter(self.compile(source))
+        interpreter.run()
+        self.assertEqual(73, interpreter.action_snapshots[-1].arg_values[0])
 
-    def test_function_call_requires_prior_declaration(self):
+    def test_function_call_accepts_later_definition(self):
         source = """
             void main()
             {
@@ -2468,8 +2463,7 @@ class TestNSSCompiler(unittest.TestCase):
             }
         """
 
-        with self.assertRaisesRegex(CompileError, "Undefined function 'Later'"):
-            self.compile(source)
+        Interpreter(self.compile(source)).run()
 
     def test_function_call_accepts_prior_prototype(self):
         ncs = self.compile(
@@ -2511,7 +2505,7 @@ class TestNSSCompiler(unittest.TestCase):
             """
         )
 
-    def test_function_before_include_cannot_see_later_included_function(self):
+    def test_function_before_include_can_see_later_included_function(self):
         source = """
             void Helper()
             {
@@ -2527,8 +2521,7 @@ class TestNSSCompiler(unittest.TestCase):
         """
         library = {"later_helper": b"void IncludedLater() {}"}
 
-        with self.assertRaisesRegex(CompileError, "Undefined function 'IncludedLater'"):
-            self.compile(source, library=library)
+        Interpreter(self.compile(source, library=library)).run()
 
     def test_function_after_include_can_see_included_function(self):
         source = """
@@ -3022,15 +3015,14 @@ class TestNSSCompiler(unittest.TestCase):
         interpreter.run()
         self.assertEqual(17, interpreter.action_snapshots[-1].arg_values[0])
 
-    def test_recursive_include_is_rejected_case_insensitively(self):
+    def test_recursive_include_is_skipped_case_insensitively(self):
         library = {
             "alpha": b'#include "Beta"',
             "beta": b'#include "ALPHA"',
         }
         script = '#include "alpha"\nvoid main() {}'
 
-        with self.assertRaisesRegex(CompileError, "Recursive include detected"):
-            self.compile(script, library=library)
+        Interpreter(self.compile(script, library=library)).run()
 
     def test_include_depth_limit_counts_root_as_first_level(self):
         library = {
@@ -4464,12 +4456,11 @@ class TestNSSCompiler(unittest.TestCase):
         self.assertRaises(CompileError, self.compile, script)
 
     def test_local_semantic_failure_occurs_before_bytecode_emission(self):
-        lexer = NssLexer()
         parser = NssParser(
             library={},
             constants=KOTOR_CONSTANTS,
             functions=KOTOR_FUNCTIONS,
-        ).parser
+        )
         root = parser.parse(
             """
             int global_value = 7;
@@ -4480,8 +4471,6 @@ class TestNSSCompiler(unittest.TestCase):
                 int duplicate;
             }
             """,
-            lexer=lexer.lexer,
-            tracking=True,
         )
         ncs = NCS()
         with self.assertRaises(CompileError):

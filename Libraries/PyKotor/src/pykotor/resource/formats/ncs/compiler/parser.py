@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from copy import copy
 from utility.system.path import Path
-from typing import TYPE_CHECKING, ClassVar, NoReturn, Sequence, cast
+from typing import TYPE_CHECKING, ClassVar, Iterator, NoReturn, Sequence, cast
 
-from ply import yacc
+from ply import lex, yacc
 
 from pykotor.resource.formats.ncs.compiler.classes import (
     AdditionAssignment,
@@ -41,11 +41,11 @@ from pykotor.resource.formats.ncs.compiler.classes import (
     FunctionDefinition,
     FunctionDefinitionParam,
     FunctionForwardDeclaration,
+    GlobalConstantDeclaration,
     GlobalVariableDeclaration,
     GlobalVariableInitialization,
     Identifier,
     IdentifierExpression,
-    IncludeScript,
     IntExpression,
     MemberAccessExpression,
     ModuloAssignment,
@@ -56,6 +56,7 @@ from pykotor.resource.formats.ncs.compiler.classes import (
     PrefixDecrementExpression,
     PrefixIncrementExpression,
     ReturnStatement,
+    SourceOrigin,
     StructDefinition,
     StructMember,
     SubtractionAssignment,
@@ -68,7 +69,7 @@ from pykotor.resource.formats.ncs.compiler.classes import (
     WhileLoopBlock,
 )
 from pykotor.resource.formats.ncs.compiler.lexer import NssLexer
-from pykotor.resource.formats.ncs.compiler.source import SourceDocument, describe_token
+from pykotor.resource.formats.ncs.compiler.source import SourceDocument, SourceLocation, describe_token
 from pykotor.resource.formats.ncs.string_encoding import encode_ncs_string
 
 if TYPE_CHECKING:
@@ -91,7 +92,7 @@ class NssParser:
         self,
         functions: list[ScriptFunction],
         constants: list[ScriptConstant],
-        library: dict[str, bytes],
+        library: dict[str, bytes] | None,
         library_lookup: Sequence[str | Path] | None = None,
         errorlog: yacc.NullLogger | None = yacc.NullLogger(),  # noqa: B008
         *,
@@ -129,7 +130,7 @@ class NssParser:
         self.parser: yacc.LRParser = yacc.LRParser(table, self.p_error)
         self.functions: list[ScriptFunction] = functions
         self.constants: list[ScriptConstant] = constants
-        self.library: dict[str, bytes] = library
+        self.library: dict[str, bytes] = {} if library is None else library
         self.max_include_depth = max_include_depth
         self.include_cache = include_cache
         if library_lookup is None:
@@ -140,7 +141,7 @@ class NssParser:
             lookup_items = list(library_lookup)
         self.library_lookup = [Path.pathify(item) for item in lookup_items]
 
-    tokens: list[str] = NssLexer.tokens
+    tokens: list[str] = [token for token in NssLexer.tokens if token != "INCLUDE"]
     literals: list[str] = NssLexer.literals
 
     precedence: tuple[tuple[str, ...], ...] = (
@@ -157,14 +158,68 @@ class NssParser:
     )
 
     def parse(self, source: str | bytes, *, source_name: str = "<string>", debug: bool = False) -> CodeRoot:
-        """Parse one named source using an independent lexer and the shared decoder."""
+        """Expand include tokens before parsing, preserving each token's origin."""
+        self._root = CodeRoot(
+            self.constants, self.functions, self.library_lookup, self.library,
+            self.max_include_depth, source_encoding=self.source_encoding,
+            include_cache=self.include_cache, source_name=source_name,
+        )
         lexer = NssLexer(source_name=source_name, source_encoding=self.source_encoding)
-        self.source = None
-        return self.parser.parse(source, lexer=lexer.lexer, tracking=True, debug=debug)
+        lexer.input(source)
+        self.source = lexer.source
+        self._tokens = list(self._expand_tokens(lexer))
+        for index, token in enumerate(self._tokens):
+            token.lexpos = index
+        tokens = iter(self._tokens)
+        try:
+            return self.parser.parse(
+                lexer=lexer.lexer, tokenfunc=lambda: next(tokens, None), tracking=True, debug=debug
+            )
+        except CompileError as exc:
+            if exc.location is not None:
+                includes = next(
+                    (token.include_stack for token in self._tokens if token.location.filename == exc.location.filename), ()
+                )
+                for include in reversed(includes):
+                    exc.add_include(include)
+            raise
+
+    def _expand_tokens(
+        self, lexer: NssLexer, includes: tuple[SourceLocation, ...] = ()
+    ) -> Iterator[lex.LexToken]:
+        context = self._root.include_context
+        while (token := lexer.token()) is not None:
+            if token.type != "INCLUDE":
+                token.file_level = len(includes) + 1
+                token.include_stack = includes
+                token.source = lexer.source
+                yield token
+                continue
+
+            try:
+                filename = lexer.token()
+                if filename is None or filename.type != "STRING_VALUE":
+                    raise CompileError("Expected an include filename", location=token.location)
+                canonical_name = context.begin_include(filename.value.value)
+                if canonical_name is None:
+                    continue
+                completed = False
+                try:
+                    source_name, source = self._root.load_include(filename.value.value)
+                    child = NssLexer(source_name=source_name, source_encoding=self.source_encoding)
+                    child.input(source)
+                    yield from self._expand_tokens(child, (*includes, token.location))
+                    completed = True
+                finally:
+                    context.end_include(canonical_name, completed=completed)
+            except CompileError as exc:
+                exc.add_include(token.location)
+                raise
 
     def p_error(self, p) -> NoReturn:
         if p is None:
-            location = self.source.location(len(self.source.text)) if self.source is not None else None
+            source = self._tokens[-1].source if self._tokens else self.source
+            location = source.location(len(source.text))
             raise CompileError("unexpected end of file", location=location)
         raise CompileError(
             f"unexpected {describe_token(p.lexeme)}",
@@ -176,8 +231,8 @@ class NssParser:
         try:
             return FieldAccess.require_lvalue(production[index])
         except CompileError as exc:
-            location = self.source.location(production.lexpos(index)) if self.source is not None else None
-            raise CompileError(exc.message, location=location) from None
+            token = self._tokens[production.lexpos(index)]
+            raise CompileError(exc.message, location=token.location) from None
 
     def p_code_root(self, p):
         """
@@ -187,36 +242,37 @@ class NssParser:
         if len(p) == 3:
             code_root = cast("CodeRoot", p[1])
             parsed_object = p[2]
-            if isinstance(parsed_object, list):
-                code_root.objects.extend(parsed_object)
-            else:
-                code_root.objects.append(parsed_object)
+            objects = parsed_object if isinstance(parsed_object, list) else [parsed_object]
+            for obj in objects:
+                obj.set_source_origin(SourceOrigin(p.slice[2].file_level, len(code_root.objects)))
+                code_root.objects.append(obj)
             p[0] = code_root
         else:
-            self.source = p.lexer.source
-            p[0] = CodeRoot(
-                constants=self.constants,
-                functions=self.functions,
-                library_lookup=self.library_lookup,
-                library=self.library,
-                max_include_depth=self.max_include_depth,
-                source_encoding=self.source_encoding,
-                include_cache=self.include_cache,
-            )
+            p[0] = self._root
 
     def p_code_root_object(self, p):
         """
-        code_root_object : include_script
-                         | typed_top_level_object
+        code_root_object : typed_top_level_object
                          | struct_definition
+                         | constant_declaration
         """  # noqa: D205, D415, D400, D212
         p[0] = p[1]
+        p.slice[0].file_level = p.slice[1].file_level
+
+    def p_constant_declaration(self, p):
+        """constant_declaration : CONST non_void_data_type variable_declarators ';'"""
+        p.slice[0].file_level = p.slice[1].file_level
+        p[0] = [
+            GlobalConstantDeclaration(p[2], declarator)
+            for declarator in p[3]
+        ]
 
     def p_struct_definition(self, p):
         """
         struct_definition : STRUCT IDENTIFIER '{' struct_members '}' ';'
         """  # noqa: D415, D400, D212, D200
         p[0] = StructDefinition(p[2], p[4])
+        p.slice[0].file_level = p.slice[1].file_level
 
     def p_struct_members(self, p):
         """
@@ -245,12 +301,6 @@ class NssParser:
             p[0] = p[1]
         else:
             p[0] = [p[1]]
-
-    def p_include_script(self, p):
-        """
-        include_script : INCLUDE STRING_VALUE
-        """  # noqa: D200, D400, D212, D415
-        p[0] = IncludeScript(p[2], library=self.library, location=p.slice[1].location)
 
     @staticmethod
     def _global_objects(
@@ -292,6 +342,7 @@ class NssParser:
         """  # noqa: D400, D212, D415, D205
         data_type = p[1]
         identifier = p[2]
+        p.slice[0].file_level = p.slice[2].file_level
         if p[3] == '(':
             parameters = p[4]
             if len(p) == 7:
@@ -458,8 +509,12 @@ class NssParser:
     def p_declaration_statement(self, p):
         """
         declaration_statement : non_void_data_type variable_declarators ';'
+                              | CONST non_void_data_type variable_declarators ';'
         """  # noqa: D200, D400, D212, D415
-        p[0] = DeclarationStatement(p[1], p[2])
+        p[0] = (
+            DeclarationStatement(p[2], p[3], is_const=True)
+            if len(p) == 5 else DeclarationStatement(p[1], p[2])
+        )
 
     def p_variable_declarators(self, p):
         """
@@ -590,7 +645,7 @@ class NssParser:
     def p_conditional_expression(self, p):
         """
         conditional_expression : binary_expression
-                               | binary_expression '?' conditional_expression ':' conditional_expression
+                               | binary_expression '?' expression ':' conditional_expression
         """  # noqa: D400, D212, D403, D415, D205
         if len(p) == 2:
             p[0] = p[1]
@@ -630,11 +685,15 @@ class NssParser:
     def p_unary_expression(self, p):
         """
         unary_expression : postfix_expression
-                         | MINUS postfix_expression
-                         | BITWISE_NOT postfix_expression
-                         | NOT postfix_expression
+                         | MINUS unary_expression
+                         | BITWISE_NOT unary_expression
+                         | NOT unary_expression
+                         | ADD unary_expression
         """  # noqa: D400, D212, D403, D415, D205
-        p[0] = p[1] if len(p) == 2 else UnaryOperatorExpression(p[2], p[1].unary)
+        if len(p) == 2:
+            p[0] = p[1]
+        else:
+            p[0] = UnaryOperatorExpression(p[2], p[1].unary)
 
     def p_return_statement(self, p: yacc.YaccProduction):
         """

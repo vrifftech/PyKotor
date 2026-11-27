@@ -23,7 +23,6 @@ if UTILITY_PATH.joinpath("utility").exists():
 from pykotor.common.scriptdefs import KOTOR_CONSTANTS, KOTOR_FUNCTIONS
 from pykotor.resource.formats.ncs import NCS
 from pykotor.resource.formats.ncs.compiler.interpreter import Interpreter
-from pykotor.resource.formats.ncs.compiler.lexer import NssLexer
 from pykotor.resource.formats.ncs.compiler.parser import NssParser
 from pykotor.resource.formats.ncs.optimizers import RemoveNopOptimizer
 
@@ -35,7 +34,6 @@ class TestNCSOptimizers(unittest.TestCase):
         library: dict[str, bytes] | None = None,
         library_lookup: str | None = None,
     ) -> NCS:
-        nssLexer = NssLexer()
         nssParser = NssParser(
             library=library,
             constants=KOTOR_CONSTANTS,
@@ -43,8 +41,7 @@ class TestNCSOptimizers(unittest.TestCase):
             library_lookup=library_lookup,
         )
 
-        parser = nssParser.parser
-        t = parser.parse(script, tracking=True)
+        t = nssParser.parse(script)
 
         ncs = NCS()
         t.compile(ncs)

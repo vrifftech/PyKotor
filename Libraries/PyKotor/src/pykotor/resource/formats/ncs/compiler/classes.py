@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import operator
 import os
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
 from utility.system.path import Path
-from typing import TYPE_CHECKING, Iterator, NamedTuple, cast
+from typing import TYPE_CHECKING, Iterator, NamedTuple
 
 from pykotor.common.script import DataType
 from pykotor.resource.formats.ncs import NCS, NCSInstruction, NCSInstructionType
@@ -17,7 +18,14 @@ from pykotor.resource.formats.ncs.compiler.numeric import (
     float32 as _float32,
     int32 as _int32,
 )
-from pykotor.resource.formats.ncs.compiler.source import CompileError, SourceLocation
+from pykotor.resource.formats.ncs.compiler.source import CompileError
+from pykotor.resource.formats.ncs.compiler.vm_arithmetic import (
+    divide_vector_float32,
+    k2_x86_shift_left,
+    k2_x86_shift_right,
+    k2_x86_unsigned_shift_right,
+)
+from pykotor.resource.formats.ncs.compiler.vm_values import float32_bits_equal, ncs_strings_equal
 from pykotor.tools.path import CaseAwarePath
 
 if TYPE_CHECKING:
@@ -69,18 +77,13 @@ class IncludeContext:
     @staticmethod
     def canonicalize(script_name: str) -> str:
         """Return the case-insensitive resource key used for include tracking."""
-        return script_name.replace("\\", "/").casefold()
+        return script_name.replace("\\", "/").casefold().removesuffix(".nss")
 
     def begin_include(self, script_name: str) -> str | None:
         """Enter an include, or return ``None`` when it was already included."""
         canonical_name = self.canonicalize(script_name)
 
-        if canonical_name in self.active:
-            cycle_start = self.active.index(canonical_name)
-            cycle = [*self.active[cycle_start:], canonical_name]
-            raise CompileError(f"Recursive include detected: {' -> '.join(cycle)}")
-
-        if canonical_name in self.included:
+        if canonical_name in self.active or canonical_name in self.included:
             return None
 
         # The root counts as the first file in the include-depth limit.
@@ -95,7 +98,7 @@ class IncludeContext:
         return canonical_name
 
     def end_include(self, canonical_name: str, *, completed: bool) -> None:
-        """Leave the active include and remember it only after successful parsing."""
+        """Leave the active include and remember it after successful expansion."""
         if not self.active or self.active[-1] != canonical_name:
             raise RuntimeError(
                 "Internal compiler error: include stack was left in an inconsistent state"
@@ -106,10 +109,10 @@ class IncludeContext:
 
 
 class ConstantValue(NamedTuple):
-    """A typed predefined constant."""
+    """A constant value, or just its type when an unevaluated branch is checked."""
 
     datatype: DataType
-    value: int | float | str
+    value: int | float | str | tuple[float, float, float] | None
 
 
 @dataclass(frozen=True)
@@ -127,6 +130,11 @@ def _emit_constant(ncs: NCS, constant: ConstantValue) -> DynamicDataType:
         ncs.add(NCSInstructionType.CONSTF, args=[_float32(float(constant.value))])
     elif constant.datatype == DataType.STRING:
         ncs.add(NCSInstructionType.CONSTS, args=[str(constant.value)])
+    elif constant.datatype == DataType.OBJECT:
+        ncs.add(NCSInstructionType.CONSTO, args=[int(constant.value)])
+    elif constant.datatype == DataType.VECTOR:
+        for value in constant.value:
+            ncs.add(NCSInstructionType.CONSTF, args=[value])
     else:
         raise CompileError(f"Unsupported compile-time constant type: {constant.datatype.name}")
     return DynamicDataType(constant.datatype)
@@ -169,7 +177,7 @@ class TopLevelObject(ABC):
         self.source_origin = origin
 
     def require_source_origin(self) -> SourceOrigin:
-        """Return source metadata after include expansion has annotated the AST."""
+        """Return declaration metadata assigned while parsing expanded tokens."""
         if self.source_origin is None:
             raise ValueError(
                 "Internal compiler error: top-level object has no source origin"
@@ -183,6 +191,26 @@ class TopLevelObject(ABC):
     def compile(self, ncs: NCS, root: CodeRoot):  # noqa: A003
         """Emit NCS bytecode after the registration pass has completed."""
         ...
+
+
+class GlobalConstantDeclaration(TopLevelObject):
+    def __init__(self, data_type: DynamicDataType, declarator: VariableDeclarator | VariableInitializer):
+        self.data_type = data_type
+        self.declarator = declarator
+
+    def register(self, root: CodeRoot) -> None:
+        identifier = self.declarator.identifier
+        root.require_variable_identifier(
+            identifier, self.require_source_origin(), context="a constant name"
+        )
+        if identifier.label in root._registered_globals or root.get_compile_time_constant(identifier) is not None:
+            raise CompileError(f"Identifier '{identifier}' is already declared")
+        root._source_constants[identifier.label] = resolve_constant_declaration(
+            self.data_type, self.declarator, root
+        )
+
+    def compile(self, ncs: NCS, root: CodeRoot):
+        pass
 
 
 class GlobalVariableInitialization(TopLevelObject):
@@ -548,10 +576,8 @@ class FunctionSymbol:
         self.declaration_origins.append(origin)
 
     def is_visible_at(self, source_origin: SourceOrigin | None) -> bool:
-        """Return whether at least one declaration precedes this source location."""
-        if source_origin is None:
-            return True
-        return any(
+        """Return whether a declaration precedes this source location."""
+        return source_origin is None or any(
             origin.source_order <= source_origin.source_order
             for origin in self.declaration_origins
         )
@@ -675,6 +701,7 @@ class CodeRoot:
         *,
         source_encoding: str | None = None,
         include_cache: IncludeSourceCache | None = None,
+        source_name: str = "<string>",
     ):
         self.objects: list[TopLevelObject] = []
         self.source_encoding = source_encoding
@@ -682,6 +709,9 @@ class CodeRoot:
 
         self.library: dict[str, bytes] = library
         self.include_context = IncludeContext(max_include_depth)
+        self.include_context.included.add(
+            IncludeContext.canonicalize(source_name.replace("\\", "/").rsplit("/", 1)[-1])
+        )
         self.functions: list[ScriptFunction] = functions
         self._engine_function_map: dict[str, EngineFunctionReference] = {}
         for routine_id, function in enumerate(functions):
@@ -707,6 +737,7 @@ class CodeRoot:
         self.function_map: dict[str, FunctionSymbol] = {}
         self._global_scope: list[ScopedValue] = []
         self._predefined_constants: dict[str, ConstantValue] = {}
+        self._source_constants: dict[str, ConstantValue] = {}
         for constant in constants:
             if constant.datatype == DataType.INT:
                 value: int | float | str = _int32(int(constant.value))
@@ -724,30 +755,46 @@ class CodeRoot:
         self._global_origins: dict[str, SourceOrigin] = {}
         self._global_function_references: set[str] = set()
         self._symbols_registered = False
-        self._next_source_order = 0
 
-    def expand_includes(self) -> None:
-        """Expand includes and annotate every declaration with its source origin."""
-        self._next_source_order = 0
-        self.objects = self._expand_include_objects(self.objects, file_level=1)
+    def load_include(self, include_name: str) -> tuple[str, bytes]:
+        """Load bytes and their identity; the parser uses the shared source decoder."""
+        cached = self.include_cache.sources.get(include_name)
+        if cached is not None:
+            return cached
+        cacheable = True
+        script_name = include_name
+        if script_name.casefold().endswith(".nss"):
+            script_name = script_name[:-4]
+        for folder in self.library_lookup:
+            filepath = folder / f"{script_name}.nss"
+            if os.path.abspath(filepath).casefold() in self.include_cache.mutable_paths:
+                cacheable = False
+            if filepath.is_file():
+                try:
+                    source = str(filepath), filepath.read_bytes()
+                except OSError as exc:
+                    raise MissingIncludeError(
+                        f"Failed to read include file '{filepath}': {exc}"
+                    ) from exc
+                if cacheable:
+                    self.include_cache.sources[include_name] = source
+                return source
 
-    def _expand_include_objects(
-        self,
-        objects: list[TopLevelObject],
-        *,
-        file_level: int,
-    ) -> list[TopLevelObject]:
-        expanded: list[TopLevelObject] = []
-        for obj in objects:
-            if isinstance(obj, IncludeScript):
-                expanded.extend(obj.expand(self, self.include_context))
-                continue
+        canonical_name = IncludeContext.canonicalize(include_name)
+        for library_name, source_bytes in self.library.items():
+            if IncludeContext.canonicalize(library_name) == canonical_name:
+                source = f"{library_name}.nss", source_bytes
+                if cacheable:
+                    self.include_cache.sources[include_name] = source
+                return source
 
-            origin = SourceOrigin(file_level, self._next_source_order)
-            self._next_source_order += 1
-            obj.set_source_origin(origin)
-            expanded.append(obj)
-        return expanded
+        search_paths = [str(folder) for folder in self.library_lookup]
+        raise MissingIncludeError(
+            f"Could not find included script '{script_name}.nss'\n"
+            f"  Searched in {len(search_paths)} path(s): {', '.join(search_paths[:3])}"
+            f"{'...' if len(search_paths) > 3 else ''}\n"
+            f"  Also checked {len(self.library)} library file(s)"
+        )
 
     def register_symbols(self) -> None:
         """Collect struct layouts, then register declarations in source order."""
@@ -762,7 +809,7 @@ class CodeRoot:
         for obj in self.objects:
             if isinstance(obj, StructDefinition):
                 self._validate_struct_source_identifiers(obj)
-            elif isinstance(obj, (GlobalVariableDeclaration, GlobalVariableInitialization)):
+            elif isinstance(obj, (GlobalVariableDeclaration, GlobalVariableInitialization, GlobalConstantDeclaration)):
                 obj.register(self)
             elif isinstance(obj, (FunctionForwardDeclaration, FunctionDefinition)):
                 obj.register(self)
@@ -863,7 +910,7 @@ class CodeRoot:
         source_origin: SourceOrigin | None,
     ) -> SourceIdentifierKind | None:
         """Classify a visible constant or function; variables and struct names are unclassified."""
-        if self.get_compile_time_constant(name) is not None:
+        if name in self._predefined_constants:
             return SourceIdentifierKind.CONSTANT
         if self.is_function_identifier(name, source_origin):
             return SourceIdentifierKind.FUNCTION
@@ -975,7 +1022,7 @@ class CodeRoot:
         )
 
         self.require_struct_layout_at(datatype, origin, context=f"global variable '{name}'")
-        if name in self._registered_globals:
+        if name in self._registered_globals or name in self._source_constants:
             raise CompileError(f"Identifier '{identifier}' is already declared")
         self._registered_globals[name] = ScopedValue(identifier, datatype)
         self._global_origins[name] = origin
@@ -1173,8 +1220,6 @@ class CodeRoot:
                 FunctionSemanticAnalyzer(self, obj).validate()
 
     def compile(self, ncs: NCS):  # noqa: A003
-        self.expand_includes()
-
         self.register_symbols()
         self.validate_semantics()
 
@@ -1280,23 +1325,16 @@ class CodeRoot:
         name: str,
         source_origin: SourceOrigin | None,
     ) -> FunctionSymbol | None:
-        """Return a user function only if it was declared at this source position."""
+        """Resolve function names at a declaration or variable-use site."""
         symbol = self.function_map.get(name)
-        if symbol is None or not symbol.is_visible_at(source_origin):
-            return None
-        return symbol
+        return symbol if symbol is not None and symbol.is_visible_at(source_origin) else None
 
     def callable_names(
         self,
         source_origin: SourceOrigin | None = None,
     ) -> tuple[str, ...]:
-        """Return callable names visible at a source position for diagnostics."""
-        user_names = tuple(
-            name
-            for name, symbol in self.function_map.items()
-            if symbol.is_visible_at(source_origin)
-        )
-        return (*user_names, *self._engine_function_map)
+        """Return available callable names for diagnostics."""
+        return (*self.function_map, *self._engine_function_map)
 
     def compile_jsr(
         self,
@@ -1367,9 +1405,9 @@ class CodeRoot:
         self,
         identifier: Identifier | str,
     ) -> ConstantValue | None:
-        """Look up a predefined constant in the identifier specification."""
+        """Look up an engine or source-defined constant."""
         label = identifier.label if isinstance(identifier, Identifier) else identifier
-        return self._predefined_constants.get(label)
+        return self._source_constants.get(label) or self._predefined_constants.get(label)
 
     def get_registered_global(
         self,
@@ -1657,45 +1695,153 @@ class FunctionDefinitionParam:
 
 
 def resolve_kotor_constant_expression(
-    expression: Expression,
-    root: CodeRoot,
-    *,
-    allow_numeric_negation: bool = False,
+    expression: Expression, root: CodeRoot, *, evaluate: bool = True
 ) -> ConstantValue | None:
-    """Resolve literals and predefined constants, preserving type restrictions.
-
-    Numeric negation is allowed only when allow_numeric_negation is set.
-    """
-    while isinstance(expression, ParenthesizedExpression):
-        expression = expression.expression
-
+    """Evaluate pure constant expressions using NCS value widths and operand types."""
+    if isinstance(expression, ParenthesizedExpression):
+        return resolve_kotor_constant_expression(expression.expression, root, evaluate=evaluate)
     if isinstance(expression, IntExpression):
-        return ConstantValue(DataType.INT, expression.value)
+        return ConstantValue(DataType.INT, _int32(expression.value))
     if isinstance(expression, FloatExpression):
         return ConstantValue(DataType.FLOAT, expression.value)
     if isinstance(expression, StringExpression):
         return ConstantValue(DataType.STRING, expression.value)
     if isinstance(expression, ObjectExpression):
         return ConstantValue(DataType.OBJECT, expression.value)
+    if isinstance(expression, VectorExpression):
+        return ConstantValue(DataType.VECTOR, expression.resolve_components(root))
     if isinstance(expression, IdentifierExpression):
+        if expression.resolved_type is not None:
+            return expression.constant_value
         return root.get_compile_time_constant(expression.identifier)
-
-    if allow_numeric_negation and isinstance(expression, UnaryOperatorExpression):
-        operand = resolve_kotor_constant_expression(
-            expression.expression1,
-            root,
-            allow_numeric_negation=False,
-        )
+    if isinstance(expression, MemberAccessExpression):
+        base = resolve_kotor_constant_expression(expression.base, root, evaluate=evaluate)
+        if base is not None and base.datatype == DataType.VECTOR and expression.member.label in ("x", "y", "z"):
+            value = base.value[("x", "y", "z").index(expression.member.label)] if evaluate else None
+            return ConstantValue(DataType.FLOAT, value)
+        return None
+    if isinstance(expression, UnaryOperatorExpression):
+        operand = resolve_kotor_constant_expression(expression.expression1, root, evaluate=evaluate)
         if operand is None:
             return None
-
-        instructions = {mapping.instruction for mapping in expression.compatibility}
-        if operand.datatype == DataType.INT and NCSInstructionType.NEGI in instructions:
-            return ConstantValue(DataType.INT, _int32(-int(operand.value)))
-        if operand.datatype == DataType.FLOAT and NCSInstructionType.NEGF in instructions:
-            return ConstantValue(DataType.FLOAT, _float32(-float(operand.value)))
-
+        for mapping in expression.compatibility:
+            if mapping.rhs != operand.datatype:
+                continue
+            if not evaluate:
+                return ConstantValue(operand.datatype, None)
+            instruction = mapping.instruction
+            value = operand.value
+            if instruction in (NCSInstructionType.NEGI, NCSInstructionType.NEGF):
+                value = -value
+            elif instruction == NCSInstructionType.COMPI:
+                value = ~value
+            elif instruction == NCSInstructionType.NOTI:
+                value = int(not value)
+            return ConstantValue(operand.datatype, _int32(value) if operand.datatype == DataType.INT else _float32(value))
+        return None
+    if isinstance(expression, TernaryConditionalExpression):
+        condition = resolve_kotor_constant_expression(expression.condition, root, evaluate=evaluate)
+        if condition is None or condition.datatype != DataType.INT:
+            return None
+        true_value = resolve_kotor_constant_expression(
+            expression.true_expr, root, evaluate=evaluate and bool(condition.value)
+        )
+        false_value = resolve_kotor_constant_expression(
+            expression.false_expr, root, evaluate=evaluate and not bool(condition.value)
+        )
+        if true_value is None or false_value is None or true_value.datatype != false_value.datatype:
+            return None
+        if not evaluate:
+            return ConstantValue(true_value.datatype, None)
+        return true_value if condition.value else false_value
+    if isinstance(expression, BinaryOperatorExpression):
+        left = resolve_kotor_constant_expression(expression.expression1, root, evaluate=evaluate)
+        if left is None:
+            return None
+        skip_right = left.datatype == DataType.INT and not left.value and any(
+            mapping.instruction == NCSInstructionType.LOGANDII for mapping in expression.compatibility
+        )
+        right = resolve_kotor_constant_expression(expression.expression2, root, evaluate=evaluate and not skip_right)
+        if right is None:
+            return None
+        for mapping in expression.compatibility:
+            if mapping.lhs == left.datatype and mapping.rhs == right.datatype:
+                # Object literals encode SELF/INVALID selectors, not resolved handles.
+                if mapping.lhs == DataType.OBJECT:
+                    return None
+                if not evaluate:
+                    return ConstantValue(mapping.result, None)
+                if skip_right:
+                    return ConstantValue(DataType.INT, 0)
+                try:
+                    return _fold_binary_constant(mapping, left.value, right.value)
+                except ZeroDivisionError as exc:
+                    raise CompileError("Division by zero in constant expression") from exc
+        if left.datatype == right.datatype == DataType.VECTOR:
+            instructions = {mapping.instruction for mapping in expression.compatibility}
+            if instructions & {NCSInstructionType.EQUALII, NCSInstructionType.NEQUALII}:
+                if not evaluate:
+                    return ConstantValue(DataType.INT, None)
+                equal = all(float32_bits_equal(a, b) for a, b in zip(left.value, right.value))
+                return ConstantValue(DataType.INT, int(equal if NCSInstructionType.EQUALII in instructions else not equal))
     return None
+
+
+def _fold_binary_constant(mapping: BinaryOperatorMapping, left, right) -> ConstantValue:
+    operation = mapping.instruction.name[:-2]
+    if operation in ("EQUAL", "NEQUAL"):
+        if mapping.lhs == DataType.STRING:
+            equal = ncs_strings_equal(left, right)
+        elif mapping.lhs == DataType.FLOAT:
+            equal = float32_bits_equal(left, right)
+        else:
+            equal = left == right
+        return ConstantValue(DataType.INT, int(equal if operation == "EQUAL" else not equal))
+    operations = {
+        "ADD": operator.add, "SUB": operator.sub, "MUL": operator.mul,
+        "DIV": operator.truediv, "INCOR": operator.or_, "EXCOR": operator.xor,
+        "BOOLAND": operator.and_, "SHLEFT": k2_x86_shift_left,
+        "SHRIGHT": k2_x86_shift_right, "USHRIGHT": k2_x86_unsigned_shift_right,
+        "GT": operator.gt,
+        "GEQ": operator.ge, "LT": operator.lt, "LEQ": operator.le,
+        "LOGAND": lambda a, b: bool(a) and bool(b),
+        "LOGOR": lambda a, b: bool(a) or bool(b),
+    }
+    if mapping.result == DataType.VECTOR:
+        if operation == "DIV":
+            value = divide_vector_float32(left, right)
+        elif mapping.lhs == mapping.rhs == DataType.VECTOR:
+            value = tuple(_float32(operations[operation](a, b)) for a, b in zip(left, right))
+        else:
+            vector, scalar = (left, right) if mapping.lhs == DataType.VECTOR else (right, left)
+            value = tuple(_float32(component * scalar) for component in vector)
+    elif mapping.lhs == mapping.rhs == DataType.INT and operation in ("DIV", "MOD"):
+        quotient = (abs(left) // abs(right)) * (-1 if (left < 0) != (right < 0) else 1)
+        value = quotient if operation == "DIV" else left - quotient * right
+    else:
+        if mapping.result == DataType.FLOAT:
+            left, right = _float32(left), _float32(right)
+        value = operations[operation](left, right)
+    if mapping.result == DataType.INT:
+        value = _int32(int(value))
+    elif mapping.result == DataType.FLOAT:
+        value = _float32(value)
+    return ConstantValue(mapping.result, value)
+
+
+def resolve_constant_declaration(
+    data_type: DynamicDataType,
+    declarator: VariableDeclarator | VariableInitializer,
+    root: CodeRoot,
+) -> ConstantValue:
+    if not isinstance(declarator, VariableInitializer):
+        raise CompileError(f"Constant '{declarator.identifier}' requires an initializer")
+    value = resolve_kotor_constant_expression(declarator.expression, root)
+    if value is None:
+        raise CompileError(f"Initializer for constant '{declarator.identifier}' must be constant")
+    if value.datatype != data_type.builtin:
+        raise CompileError(f"Type mismatch in initializer for constant '{declarator.identifier}'")
+    return value
 
 
 def _normalize_default_parameter(
@@ -1703,70 +1849,27 @@ def _normalize_default_parameter(
     root: CodeRoot,
     function_name: str,
 ) -> None:
-    """Validate and normalize an optional parameter value."""
-    expression = parameter.default
-    if expression is None:
+    """Resolve a default once so omitted arguments emit its constant value."""
+    if parameter.default is None:
         return
-
     datatype = parameter.data_type.builtin
-    parameter_name = parameter.identifier.label
-
-    if datatype in (DataType.INT, DataType.FLOAT, DataType.STRING):
-        constant = resolve_kotor_constant_expression(
-            expression,
-            root,
-            allow_numeric_negation=False,
+    constant = resolve_kotor_constant_expression(parameter.default, root)
+    if constant is None:
+        raise CompileError(
+            f"Non-constant default value for parameter '{parameter.identifier}' in '{function_name}'"
         )
-        if constant is None:
-            raise CompileError(
-                f"Non-constant default value for parameter '{parameter_name}' in '{function_name}'"
-                "\n  KotOR defaults must be literals or predefined constants"
-            )
-        if constant.datatype != datatype:
-            raise CompileError(
-                f"Default value type mismatch for parameter '{parameter_name}' in '{function_name}'"
-                f"\n  Expected: {datatype.name.lower()}"
-                f"\n  Got: {constant.datatype.name.lower()}"
-            )
-
-        if datatype == DataType.INT:
-            parameter.default = IntExpression(_int32(int(constant.value)))
-        elif datatype == DataType.FLOAT:
-            parameter.default = FloatExpression(_float32(float(constant.value)))
-        else:
-            parameter.default = StringExpression(str(constant.value))
-        return
-
-    if datatype == DataType.OBJECT:
-        constant = resolve_kotor_constant_expression(
-            expression, root, allow_numeric_negation=False
+    if constant.datatype != datatype:
+        raise CompileError(
+            f"Default value type mismatch for parameter '{parameter.identifier}' in '{function_name}'"
         )
-        if constant is None or constant.datatype != DataType.OBJECT:
-            raise CompileError(
-                f"Non-constant default value for parameter '{parameter_name}' in '{function_name}'"
-                "\n  Object defaults must be OBJECT_SELF or OBJECT_INVALID"
-            )
-        parameter.default = ObjectExpression(int(constant.value))
-        return
-
     if datatype == DataType.VECTOR:
-        while isinstance(expression, ParenthesizedExpression):
-            expression = expression.expression
-        if not isinstance(expression, VectorExpression):
-            raise CompileError(
-                f"Non-constant default value for parameter '{parameter_name}' in '{function_name}'"
-                "\n  Vector defaults must be vector literals"
-            )
-
-        parameter.default = VectorExpression(
-            *(FloatExpression(value) for value in expression.resolve_components(root))
-        )
-        return
-
-    raise CompileError(
-        f"Type '{datatype.name.lower()}' does not support default parameters"
-        f"\n  Parameter: {parameter_name} in '{function_name}'"
-    )
+        parameter.default = VectorExpression(*(FloatExpression(value) for value in constant.value))
+    else:
+        expressions = {
+            DataType.INT: IntExpression, DataType.FLOAT: FloatExpression,
+            DataType.STRING: StringExpression, DataType.OBJECT: ObjectExpression,
+        }
+        parameter.default = expressions[datatype](constant.value)
 
 
 def _validate_and_normalize_default_parameters(
@@ -1789,110 +1892,6 @@ def _validate_and_normalize_default_parameters(
             parameter,
             root,
             function_name,
-        )
-
-
-class IncludeScript(TopLevelObject):
-    def __init__(
-        self,
-        file: StringExpression,
-        library: dict[str, bytes] | None = None,
-        *,
-        location: SourceLocation | None = None,
-    ):
-        self.location = location
-        self.file: StringExpression = file
-        self.library: dict[str, bytes] = {} if library is None else library
-
-    def expand(
-        self,
-        root: CodeRoot,
-        context: IncludeContext,
-    ) -> list[TopLevelObject]:
-        """Parse this include and recursively expand its nested includes."""
-        try:
-            canonical_name = context.begin_include(self.file.value)
-        except CompileError as exc:
-            exc.add_include(self.location)
-            raise
-        if canonical_name is None:
-            return []
-
-        completed = False
-        try:
-            included_root = self._parse(root)
-            included_file_level = len(context.active) + 1
-            expanded = root._expand_include_objects(
-                included_root.objects,
-                file_level=included_file_level,
-            )
-            completed = True
-            return expanded
-        except CompileError as exc:
-            exc.add_include(self.location)
-            raise
-        finally:
-            context.end_include(canonical_name, completed=completed)
-
-    def _parse(self, root: CodeRoot) -> CodeRoot:
-        from pykotor.resource.formats.ncs.compiler.parser import NssParser  # noqa: PLC0415
-
-        lookup_paths = cast(
-            "list[str] | None",
-            [str(path) for path in root.library_lookup] if root.library_lookup else None,
-        )
-        parser = NssParser(
-            root.functions,
-            root.constants,
-            root.library,
-            lookup_paths,
-            max_include_depth=root.include_context.max_depth,
-            source_encoding=root.source_encoding,
-            include_cache=root.include_cache,
-        )
-        source_name, source_bytes = self._get_script(root)
-        return parser.parse(source_bytes, source_name=source_name)
-
-    def compile(self, ncs: NCS, root: CodeRoot):  # noqa: A003
-        raise RuntimeError(
-            "Internal compiler error: include directive reached bytecode emission"
-        )
-
-    def _get_script(self, root: CodeRoot) -> tuple[str, bytes]:
-        """Load bytes and their identity; the parser uses the shared source decoder."""
-        cached = root.include_cache.sources.get(self.file.value)
-        if cached is not None:
-            return cached
-        cacheable = True
-        for folder in root.library_lookup:
-            filepath = folder / f"{self.file.value}.nss"
-            if os.path.abspath(filepath).casefold() in root.include_cache.mutable_paths:
-                cacheable = False
-            if filepath.is_file():
-                try:
-                    source = str(filepath), filepath.read_bytes()
-                except OSError as exc:
-                    raise MissingIncludeError(
-                        f"Failed to read include file '{filepath}': {exc}"
-                    ) from exc
-                if cacheable:
-                    root.include_cache.sources[self.file.value] = source
-                return source
-
-        canonical_name = IncludeContext.canonicalize(self.file.value)
-        for library_name, source_bytes in self.library.items():
-            if IncludeContext.canonicalize(library_name) == canonical_name:
-                source = f"{library_name}.nss", source_bytes
-                if cacheable:
-                    root.include_cache.sources[self.file.value] = source
-                return source
-
-        search_paths = [str(folder) for folder in root.library_lookup]
-        raise MissingIncludeError(
-            f"Could not find included script '{self.file.value}.nss'\n"
-            f"  Searched in {len(search_paths)} path(s): {', '.join(search_paths[:3])}"
-            f"{'...' if len(search_paths) > 3 else ''}\n"
-            f"  Also checked {len(self.library)} library file(s)"
         )
 
 
@@ -1955,7 +1954,7 @@ class FieldAccess:
 
     @classmethod
     def from_expression(cls, expression: Expression) -> FieldAccess | None:
-        """Unwrap parentheses/members only; calls and other values are not lvalues."""
+        """Find identifier-rooted storage, excluding resolved constants and temporaries."""
         members: list[Identifier] = []
         while True:
             if isinstance(expression, ParenthesizedExpression):
@@ -1964,6 +1963,8 @@ class FieldAccess:
                 members.append(expression.member)
                 expression = expression.base
             elif isinstance(expression, IdentifierExpression):
+                if expression.constant_value is not None:
+                    return None
                 return cls([expression.identifier, *reversed(members)])
             elif isinstance(expression, FieldAccessExpression):
                 return cls([*expression.field_access.identifiers, *reversed(members)])
@@ -1989,8 +1990,6 @@ class FieldAccess:
 
         first_ident: Identifier = self.identifiers[0]
         source_origin = block.context.semantic.source_origin
-        if root.get_compile_time_constant(first_ident) is not None:
-            raise CompileError(f"Cannot assign to compile-time constant '{first_ident}'")
         if root.is_function_identifier(first_ident.label, source_origin):
             raise CompileError(
                 f"Function identifier '{first_ident.label}' cannot be used as a variable"
@@ -2092,6 +2091,8 @@ class IdentifierExpression(Expression):
     def __init__(self, value: Identifier):
         super().__init__()
         self.identifier: Identifier = value
+        self.constant_value: ConstantValue | None = None
+        self.resolved_type: DynamicDataType | None = None
 
     def __eq__(self, other: IdentifierExpression | object) -> bool:
         if self is other:
@@ -2108,7 +2109,7 @@ class IdentifierExpression(Expression):
 
     def _compile(self, ncs: NCS, root: CodeRoot, block: CodeBlock) -> DynamicDataType:  # noqa: A003
         source_origin = block.context.semantic.source_origin
-        constant = root.get_compile_time_constant(self.identifier)
+        constant = resolve_kotor_constant_expression(self, root)
         if constant is not None:
             return _emit_constant(ncs, constant)
         if root.is_function_identifier(self.identifier.label, source_origin):
@@ -2465,7 +2466,7 @@ class FunctionCallExpression(Expression):
     def _compile(self, ncs: NCS, root: CodeRoot, block: CodeBlock) -> DynamicDataType:
         name = self._function.label
         source_origin = block.context.semantic.source_origin
-        symbol = root.get_visible_function(name, source_origin)
+        symbol = root.function_map.get(name)
         if symbol is not None:
             return root.compile_jsr(ncs, block, symbol, *self._args)
 
@@ -3248,10 +3249,13 @@ class DeclarationStatement(Statement):
         self,
         data_type: DynamicDataType,
         declarators: list[VariableDeclarator | VariableInitializer],
+        *,
+        is_const: bool = False,
     ):
         super().__init__()
         self.data_type: DynamicDataType = data_type
         self.declarators: list[VariableDeclarator | VariableInitializer] = declarators
+        self.is_const = is_const
 
     def compile(
         self,
@@ -3262,6 +3266,8 @@ class DeclarationStatement(Statement):
         break_instruction: NCSInstruction | None,
         continue_instruction: NCSInstruction | None,
     ):
+        if self.is_const:
+            return
         for declarator in self.declarators:
             declarator.compile(ncs, root, block, self.data_type)
 
@@ -3836,7 +3842,6 @@ class SwitchStatement(Statement):
             constant = resolve_kotor_constant_expression(
                 label.expression,
                 root,
-                allow_numeric_negation=True,
             )
             if constant is None or constant.datatype != DataType.INT:
                 raise ValueError(
